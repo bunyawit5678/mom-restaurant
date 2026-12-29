@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo, useSyncExternalStore } from "react";
 import {
     listenToActiveOrders,
     listenToOrders,
@@ -19,6 +19,8 @@ import {
 } from "@/lib/firestore";
 import { generatePromptPayPayload } from "@/lib/promptpay";
 import { CATEGORIES } from "@/data/menu";
+import { signOutOwner } from "@/lib/auth";
+import OwnerGate from "@/components/OwnerGate";
 
 // Config
 const PROMPTPAY_PHONE = "0637305219";
@@ -67,10 +69,11 @@ function PromptPayQR({ amount, phone }) {
         if (!canvasRef.current) return;
         const payload = generatePromptPayPayload(phone, amount);
 
+        const canvas = canvasRef.current;
         import("qrcode").then((QRCode) => {
-            QRCode.toCanvas(canvasRef.current, payload, {
+            QRCode.toCanvas(canvas, payload, {
                 width:  200,
-                margin: 2,
+                margin: 4,
                 color: { dark: "#111111", light: "#EDE9FE" },
             });
         });
@@ -78,15 +81,70 @@ function PromptPayQR({ amount, phone }) {
 
     return (
         <div style={{background:'#EDE9FE',borderRadius:'12px',padding:'16px',display:'flex',flexDirection:'column',alignItems:'center'}}>
-            <canvas ref={canvasRef} style={{borderRadius:'8px'}} />
+            <canvas key={amount} ref={canvasRef} style={{borderRadius:'8px'}} />
             <p style={{marginTop:'8px',fontSize:'13px',color:'#7C3AED',fontWeight:600}}>สแกนเพื่อจ่าย ฿{amount.toLocaleString()}</p>
         </div>
     );
 }
 
+function validAmount(amount) {
+    const value = Number(amount);
+    return value > 0 && Number.isSafeInteger(Math.round(value * 100)) && value === Number(value.toFixed(2));
+}
+
+// 0 is allowed so that a cancelled order can still be closed
+function canClose(amount) {
+    return amount !== "" && (Number(amount) === 0 || validAmount(amount));
+}
+
+function confirmPaid(amount) {
+    return window.confirm(Number(amount) === 0
+        ? "ปิดบิลนี้โดยไม่เก็บเงินใช่ไหม?"
+        : `ได้รับเงิน ฿${Number(amount).toLocaleString()} แล้วใช่ไหม?`);
+}
+
+async function changeStatus(orderId, status) {
+    try {
+        await updateOrderStatus(orderId, status);
+    } catch (e) {
+        console.error(e);
+        window.alert("เปลี่ยนสถานะไม่ได้ ลองใหม่อีกครั้ง");
+    }
+}
+
+function subscribeOnline(onChange) {
+    window.addEventListener("online", onChange);
+    window.addEventListener("offline", onChange);
+    return () => {
+        window.removeEventListener("online", onChange);
+        window.removeEventListener("offline", onChange);
+    };
+}
+
+function TakeawayPayment({ order }) {
+    const [amount, setAmount] = useState(order.total);
+    return <>
+        <label>ยอดรับชำระ ฿ <input type="number" step="0.01" min="0.01" value={amount}
+            onChange={e => setAmount(e.target.value)} style={{width:110,padding:8}} /></label>
+        {validAmount(amount) && <PromptPayQR amount={Number(amount)} phone={PROMPTPAY_PHONE} />}
+        {order.status === "ready" && <button disabled={!canClose(amount)}
+            style={{background:"#065F46",color:"white",padding:12,borderRadius:10,width:"100%"}}
+            onClick={async () => {
+                if (!confirmPaid(amount)) return;
+                try { await updateOrder(order.id, {total:Number(amount),status:"done"}); }
+                catch { alert("ปิดบิลไม่สำเร็จ กรุณาตรวจการเชื่อมต่อ"); }
+            }}>รับเงินและส่งมอบแล้ว ✓</button>}
+    </>;
+}
+
+function OrderNote({ children }) {
+    return children ? <div style={{background:"#FEF3C7",color:"#78350F",padding:8,
+        whiteSpace:"pre-wrap",overflowWrap:"anywhere",fontWeight:600}}>{children}</div> : null;
+}
+
 function TableModal({ tableNum, orders, onClose, onClear }) {
     const grandTotal = orders.reduce((s, o) => s + (o.total ?? 0), 0);
-    const notes      = orders.map((o) => o.note).filter(Boolean);
+
 
     const [customTotal, setCustomTotal] = useState(grandTotal);
 
@@ -94,8 +152,18 @@ function TableModal({ tableNum, orders, onClose, onClear }) {
         setCustomTotal(grandTotal);
     }, [grandTotal]);
 
-    async function handleStatusChange(orderId, status) {
-        try { await updateOrderStatus(orderId, status); } catch(e) { console.error(e); }
+    const [saving, setSaving] = useState(false);
+
+    async function handleClear() {
+        if (!confirmPaid(customTotal)) return;
+        setSaving(true);
+        try {
+            await onClear(Number(customTotal));
+        } catch (e) {
+            console.error(e);
+            window.alert("ปิดบิลไม่สำเร็จ กรุณาตรวจการเชื่อมต่อ");
+            setSaving(false);
+        }
     }
 
     return (
@@ -124,17 +192,17 @@ function TableModal({ tableNum, orders, onClose, onClear }) {
                                 </div>
                                 <div style={{display:'flex',gap:'6px'}}>
                                     {order.status === 'pending' && (
-                                        <button onClick={() => handleStatusChange(order.id,'preparing')} style={{fontSize:'11px',padding:'4px 10px',background:'#FFF7ED',color:'#EA580C',border:'1px solid #FDBA74',borderRadius:'8px',fontWeight:600,cursor:'pointer'}}>กำลังทำ</button>
+                                        <button onClick={() => changeStatus(order.id,'preparing')} style={{fontSize:'15px',minHeight:'44px',padding:'8px 16px',background:'#FFF7ED',color:'#EA580C',border:'1px solid #FDBA74',borderRadius:'8px',fontWeight:600,cursor:'pointer'}}>กำลังทำ</button>
                                     )}
                                     {order.status === 'preparing' && (
-                                        <button onClick={() => handleStatusChange(order.id,'ready')} style={{fontSize:'11px',padding:'4px 10px',background:'#D1FAE5',color:'#059669',border:'1px solid #6EE7B7',borderRadius:'8px',fontWeight:600,cursor:'pointer'}}>พร้อมแล้ว</button>
+                                        <button onClick={() => changeStatus(order.id,'ready')} style={{fontSize:'15px',minHeight:'44px',padding:'8px 16px',background:'#D1FAE5',color:'#059669',border:'1px solid #6EE7B7',borderRadius:'8px',fontWeight:600,cursor:'pointer'}}>พร้อมแล้ว</button>
                                     )}
                                 </div>
                             </div>
                             {(order.items ?? []).map((item, i) => (
                                 <div key={i} style={{display:'flex',alignItems:'flex-start',justifyContent:'space-between',padding:'8px 12px',borderTop:'1px solid #F3F4F6'}}>
                                     <div style={{flex:1}}>
-                                        <div style={{fontSize:'14px',fontWeight:500,color:'#111111'}}>{item.name}</div>
+                                        <div style={{fontSize:'14px',fontWeight:500,color:'#111111'}}>{item.name}</div><OrderNote>{item.specialNote}</OrderNote>
                                         <div style={{fontSize:'13px',color:'#6B7280'}}>{item.qty} × ฿{item.price}</div>
                                         {item.selectedOptions && item.selectedOptions.length > 0 && (
                                             <div style={{fontSize:'12px',color:'#9CA3AF',marginTop:'2px'}}>
@@ -149,15 +217,9 @@ function TableModal({ tableNum, orders, onClose, onClear }) {
                                     <div style={{fontSize:'14px',fontWeight:600,color:'#111111'}}>฿{item.qty * item.price}</div>
                                 </div>
                             ))}
+                            <OrderNote>{order.note}</OrderNote>
                         </div>
                     ))}
-                    
-                    {notes.length > 0 && (
-                        <div style={{background:'#FFFBEB',padding:'12px',borderRadius:'8px',marginTop:'16px'}}>
-                            <div style={{fontSize:'12px',fontWeight:600,color:'#D97706',marginBottom:'4px'}}>หมายเหตุ</div>
-                            {notes.map((n, i) => <div key={i} style={{fontSize:'13px',color:'#92400E'}}>{n}</div>)}
-                        </div>
-                    )}
                     
                     <div style={{marginTop:'24px',marginBottom:'24px',display:'flex',flexDirection:'column',gap:'12px'}}>
                         <div style={{display:'flex',alignItems:'center',justifyContent:'space-between'}}>
@@ -168,17 +230,17 @@ function TableModal({ tableNum, orders, onClose, onClear }) {
                             <span style={{fontSize:'15px',color:'#111111',fontWeight:700,width:'80px'}}>ยอดสุทธิ</span>
                             <input 
                                 type="number" 
-                                value={customTotal === '' ? '' : customTotal} 
+                                step="0.01" value={customTotal}
                                 onChange={e => {
                                     const val = e.target.value;
                                     if (val === '') {
                                         setCustomTotal('');
                                     } else {
-                                        const num = parseInt(val, 10);
+                                        const num = Number(val);
                                         if (num >= 0) setCustomTotal(num);
                                     }
                                 }}
-                                style={{flex:1, padding:'12px', fontSize:'24px', fontWeight:700, color:'#7C3AED', border:'1px solid #E5E7EB', borderRadius:'12px', textAlign:'right', outline:'none', background:'#FAFAFA'}} 
+                                style={{flex:1, minWidth:0, padding:'12px', fontSize:'24px', fontWeight:700, color:'#7C3AED', border:'1px solid #E5E7EB', borderRadius:'12px', textAlign:'right', outline:'none', background:'#FAFAFA'}} 
                             />
                             <span style={{fontSize:'20px',fontWeight:700,color:'#7C3AED'}}>฿</span>
                         </div>
@@ -189,14 +251,14 @@ function TableModal({ tableNum, orders, onClose, onClear }) {
                         </div>
                     </div>
                     
-                    {orders.some(o => o.status === 'pending') && (
+                    {orders.length > 0 && validAmount(customTotal) && (
                         <div style={{display:'flex',justifyContent:'center',marginBottom:'24px'}}>
                             <PromptPayQR amount={Number(customTotal) || 0} phone={PROMPTPAY_PHONE} />
                         </div>
                     )}
                     
                     <div style={{display:'flex',flexDirection:'column',gap:'12px'}}>
-                        <button onClick={() => onClear(Number(customTotal) || 0)} style={{width:'100%',padding:'16px',background:'#10B981',color:'white',borderRadius:'12px',border:'none',fontWeight:700,fontSize:'16px'}}>รับชำระและปิดโต๊ะ (Clear Table)</button>
+                        <button disabled={saving || !canClose(customTotal)} onClick={handleClear} style={{width:'100%',padding:'16px',background:'#047857',color:'white',borderRadius:'12px',border:'none',fontWeight:700,fontSize:'16px'}}>{saving ? 'กำลังบันทึก...' : 'รับเงินแล้ว เคลียร์โต๊ะ'}</button>
                         <button onClick={onClose} style={{width:'100%',padding:'14px',background:'#F3F4F6',color:'#6B7280',borderRadius:'12px',border:'none',fontWeight:600,fontSize:'15px'}}>ปิด</button>
                     </div>
                 </div>
@@ -216,7 +278,7 @@ function HistoryModal({ order, onClose }) {
                 </div>
                 <div style={{padding:'0 16px 16px',display:'flex',alignItems:'center',justifyContent:'space-between'}}>
                     <div>
-                        <h2 style={{fontSize:'17px',fontWeight:700,margin:0}}>โต๊ะ {order.table} <span style={{fontSize:'13px',fontWeight:400,color:'#6B7280',marginLeft:'8px'}}>{formatTime(order.createdAt)}</span></h2>
+                        <h2 style={{fontSize:'17px',fontWeight:700,margin:0}}>{order.orderType === 'takeaway' ? `🛍️ คิวที่ ${order.queueNumber ?? '-'}` : `โต๊ะ ${order.table}`} <span style={{fontSize:'13px',fontWeight:400,color:'#6B7280',marginLeft:'8px'}}>{formatTime(order.createdAt)}</span></h2>
                         {order.customerName && <p style={{fontSize:'12px',color:'#6B7280',margin:'2px 0 0'}}>สั่งโดย: {order.customerName}</p>}
                     </div>
                     <button onClick={onClose} style={{background:'none',border:'none',fontSize:'20px',color:'#6B7280'}}>✕</button>
@@ -225,7 +287,7 @@ function HistoryModal({ order, onClose }) {
                     {(order.items ?? []).map((item, i) => (
                         <div key={i} style={{display:'flex',alignItems:'flex-start',justifyContent:'space-between',padding:'8px 0',borderBottom:'1px solid #F3F4F6'}}>
                             <div style={{flex:1}}>
-                                <div style={{fontSize:'14px',fontWeight:500,color:'#111111'}}>{item.name}</div>
+                                <div style={{fontSize:'14px',fontWeight:500,color:'#111111'}}>{item.name}</div><OrderNote>{item.specialNote}</OrderNote>
                                 <div style={{fontSize:'13px',color:'#6B7280'}}>{item.qty} × ฿{item.price}</div>
                                 {item.selectedOptions && item.selectedOptions.length > 0 && (
                                     <div style={{fontSize:'12px',color:'#9CA3AF',marginTop:'2px'}}>
@@ -245,7 +307,7 @@ function HistoryModal({ order, onClose }) {
                     )}
                     <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginTop:'24px'}}>
                         <StatusBadge status={order.status} />
-                        <span style={{fontSize:'20px',fontWeight:700,color:'#7C3AED'}}>฿{order.total.toLocaleString()}</span>
+                        <span style={{fontSize:'20px',fontWeight:700,color:'#7C3AED'}}>฿{(order.total ?? 0).toLocaleString()}</span>
                     </div>
                 </div>
             </div>
@@ -452,7 +514,7 @@ function MenuItemFormModal({ onClose, optionGroups, editItem }) {
                     type: g.type,
                     choices: g.choices
                         .filter(c => c.label.trim())
-                        .map(c => ({ id: c.id, label: c.label.trim(), priceAdd: Number(c.priceAdd) || 0 }))
+                        .map(c => ({ id: c.id, label: c.label.trim(), priceAdd: Number(c.priceAdd) || 0, available: c.available !== false }))
                 })).filter(g => g.label && g.choices.length > 0),
             };
 
@@ -698,7 +760,78 @@ function AddMenuModal({ onClose, optionGroups }) {
     return <MenuItemFormModal onClose={onClose} optionGroups={optionGroups} editItem={null} />;
 }
 
+function playBell(context) {
+    for (const [delay, pitch] of [[0,880],[0.22,1175],[0.52,880],[0.74,1175]]) {
+        const start = context.currentTime + delay;
+        const tone = context.createOscillator();
+        const volume = context.createGain();
+        tone.frequency.value = pitch;
+        volume.gain.setValueAtTime(0, start);
+        volume.gain.linearRampToValueAtTime(0.32, start + 0.01);
+        volume.gain.exponentialRampToValueAtTime(0.001, start + 0.35);
+        tone.connect(volume).connect(context.destination);
+        tone.start(start);
+        tone.stop(start + 0.36);
+    }
+}
+
 export default function AdminPage() {
+    return <OwnerGate><Dashboard /></OwnerGate>;
+}
+
+function Dashboard() {
+    const audio = useRef(null);
+    const previousIds = useRef(null);
+    const [soundOn, setSoundOn] = useState(false);
+
+    async function enableSound() {
+        try {
+            const context = audio.current ??= new AudioContext();
+            context.onstatechange = () => setSoundOn(context.state === "running");
+            await context.resume();
+            setSoundOn(context.state === "running");
+            playBell(context);
+        } catch {
+            setSoundOn(false);
+            alert("เปิดเสียงไม่ได้ กรุณาตรวจการตั้งค่าเสียงของเบราว์เซอร์");
+        }
+    }
+
+    useEffect(() => () => {
+        if (audio.current) {
+            audio.current.onstatechange = null;
+            audio.current.close();
+            audio.current = null;
+        }
+    }, []);
+
+    // Keep the screen on while sound is on: a sleeping phone does not chime.
+    // The browser drops the lock whenever the page is hidden, so ask again.
+    useEffect(() => {
+        if (!soundOn) return;
+        let lock = null;
+        let stopped = false;
+        async function keepAwake() {
+            if (document.visibilityState !== "visible") return;
+            try {
+                const next = await navigator.wakeLock?.request("screen");
+                if (stopped) next?.release();
+                else lock = next;
+            } catch (e) {
+                console.warn("wake lock unavailable", e);
+            }
+        }
+        keepAwake();
+        document.addEventListener("visibilitychange", keepAwake);
+        return () => {
+            stopped = true;
+            document.removeEventListener("visibilitychange", keepAwake);
+            lock?.release();
+        };
+    }, [soundOn]);
+
+    const online = useSyncExternalStore(subscribeOnline, () => navigator.onLine, () => true);
+    const [loadError,     setLoadError]     = useState(false);
     const [activeTab,     setActiveTab]     = useState("tables");
     const [activeOrders,  setActiveOrders]  = useState([]);
     const [allOrders,     setAllOrders]     = useState([]);
@@ -717,25 +850,39 @@ export default function AdminPage() {
     useEffect(() => {
         const unsub = listenToOptionGroups((groups) => setOptionGroups(groups));
         return () => unsub();
-    }, []);
+    }, [refreshKey]);
 
     useEffect(() => {
         const unsub = listenToActiveOrders((orders) => {
+            const previous = previousIds.current;
+            previousIds.current = new Set(orders.map(o => o.id));
+            if (previous && audio.current?.state === "running" &&
+                orders.some(o => o.status === "pending" && !previous.has(o.id))) {
+                playBell(audio.current);
+                navigator.vibrate?.([300, 150, 300]);
+            }
             setActiveOrders(orders);
             setLoading(false);
+            setLoadError(false);
+        }, (e) => {
+            console.error(e);
+            setLoadError(true);
         });
         return () => unsub();
-    }, []);
+    }, [refreshKey]);
 
     useEffect(() => {
-        const unsub = listenToOrders((orders) => setAllOrders(orders));
+        const unsub = listenToOrders((orders) => setAllOrders(orders), (e) => {
+            console.error(e);
+            setLoadError(true);
+        });
         return () => unsub();
-    }, []);
+    }, [refreshKey]);
 
     useEffect(() => {
         const unsub = listenToMenu((items) => setMenuItems(items));
         return () => unsub();
-    }, []);
+    }, [refreshKey]);
 
     const today = new Date().toDateString();
     const todayOrders = allOrders.filter((o) => {
@@ -745,7 +892,7 @@ export default function AdminPage() {
     const revenue = todayOrders
         .filter((o) => o.status === "paid" || o.status === "done")
         .reduce((s, o) => s + (o.total ?? 0), 0);
-    const pendingCount = activeOrders.filter((o) => o.status === "pending").length;
+    const unpaidCount = activeOrders.filter((o) => o.status !== "paid").length;
 
     // Split active orders: dine-in vs takeaway, sorted oldest-first
     const activeTakeawayOrders = [...activeOrders]
@@ -762,7 +909,9 @@ export default function AdminPage() {
     function tableStatus(orders) {
         if (orders.length === 0) return "empty";
         if (orders.some((o) => o.status === "pending")) return "pending";
-        return "paid";
+        if (orders.some(o => o.status === "preparing")) return "preparing";
+        if (orders.some(o => o.status === "ready")) return "ready";
+        return orders.every(o => o.status === "paid") ? "paid" : "pending";
     }
 
     function tableTotal(orders) {
@@ -809,6 +958,8 @@ export default function AdminPage() {
             <div style={{background:'white',borderBottom:'1px solid #E5E7EB',height:'56px',padding:'0 16px',display:'flex',alignItems:'center',justifyContent:'space-between'}}>
                 <div style={{fontWeight:700,fontSize:'17px',color:'#111111',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',marginRight:'8px'}}>แดชบอร์ด ครัวตุ๊กตาอาหารตามสั่ง</div>
                 <div style={{display:'flex',alignItems:'center',gap:'10px',flexShrink:0}}>
+                    {soundOn && <button onClick={enableSound} style={{padding:6,fontSize:13,borderRadius:8,
+                        background:"#D1FAE5",color:"#111827"}}>🔔 ทดสอบเสียง</button>}
                     <button
                         onClick={() => {
                             setRefreshing(true);
@@ -821,12 +972,25 @@ export default function AdminPage() {
                         <span style={{display:'inline-block',transition:'transform 0.5s',transform: refreshing ? 'rotate(360deg)' : 'none'}}>🔄</span>
                         <span style={{fontSize:'12px',fontWeight:500}}>รีเฟรช</span>
                     </button>
-                    <div style={{display:'flex',alignItems:'center',gap:'6px',fontSize:'13px',fontWeight:600,color:'#10B981'}}>
-                        <div style={{width:'8px',height:'8px',borderRadius:'4px',background:'#10B981',animation:'pulse 2s infinite'}} />
-                        Live
+                    <div style={{display:'flex',alignItems:'center',gap:'6px',fontSize:'13px',fontWeight:600,color: online ? '#047857' : '#DC2626',whiteSpace:'nowrap'}}>
+                        <div style={{width:'8px',height:'8px',borderRadius:'4px',background: online ? '#10B981' : '#DC2626'}} />
+                        {online ? 'เน็ตปกติ' : 'เน็ตหลุด'}
                     </div>
                 </div>
             </div>
+
+            {!soundOn && (
+                <button onClick={enableSound} style={{width:'100%',minHeight:'56px',background:'#DC2626',color:'white',border:'none',fontSize:'17px',fontWeight:700}}>
+                    🔔 แตะที่นี่เพื่อเปิดเสียงเตือนออเดอร์
+                </button>
+            )}
+
+            {loadError && (
+                <div role="alert" style={{background:'#FEF2F2',color:'#B91C1C',padding:'12px 16px',fontSize:'15px',fontWeight:600}}>
+                    โหลดออเดอร์ไม่ได้ กดปุ่มรีเฟรชด้านบน ถ้ายังไม่ได้ ให้ออกจากระบบแล้วเข้าใหม่
+                    <button onClick={signOutOwner} style={{display:'block',marginTop:'8px',minHeight:'44px',padding:'8px 16px',fontSize:'15px',fontWeight:600,background:'white',color:'#B91C1C',border:'1px solid #FCA5A5',borderRadius:'8px'}}>ออกจากระบบ</button>
+                </div>
+            )}
 
             {/* STATS ROW */}
             <div style={{display:'flex',padding:'12px 16px',background:'#FAFAFA',borderBottom:'1px solid #E5E7EB',gap:'12px'}}>
@@ -840,7 +1004,7 @@ export default function AdminPage() {
                 </div>
                 <div style={{flex:1,background:'white',padding:'12px',borderRadius:'12px',border:'1px solid #E5E7EB',display:'flex',flexDirection:'column',alignItems:'center'}}>
                     <div style={{fontSize:'11px',color:'#6B7280',marginBottom:'4px'}}>รอชำระ</div>
-                    <div style={{fontSize:'22px',fontWeight:700,color:'#EF4444'}}>{pendingCount}</div>
+                    <div style={{fontSize:'22px',fontWeight:700,color:'#EF4444'}}>{unpaidCount}</div>
                 </div>
             </div>
 
@@ -881,13 +1045,13 @@ export default function AdminPage() {
                                             display:'flex',
                                             flexDirection:'column',
                                             textAlign:'left',
-                                            borderLeft: status === 'pending' ? '3px solid #F59E0B' : status === 'paid' ? '3px solid #10B981' : '1px solid #E5E7EB',
+                                            borderLeft: status === 'pending' ? '3px solid #F59E0B' : status === 'preparing' ? '3px solid #EA580C' : status === 'empty' ? '1px solid #E5E7EB' : '3px solid #10B981',
                                             opacity: status === 'empty' ? 0.6 : 1
                                         }}
                                     >
                                         <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start',width:'100%',marginBottom:'12px'}}>
                                             <div style={{fontSize:'15px',fontWeight:700,color:'#111111'}}>โต๊ะ {tableNum}</div>
-                                            <StatusBadge status={status === 'empty' ? 'empty' : (status === 'pending' ? 'pending' : 'paid')} />
+                                            <StatusBadge status={status} />
                                         </div>
                                         {status !== 'empty' && (
                                             <>
@@ -929,20 +1093,25 @@ export default function AdminPage() {
                                         </div>
                                         <StatusBadge status={order.status} />
                                     </div>
-                                    <div style={{fontSize:'12px',color:'#6B7280',marginBottom:'8px',whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}>
-                                        {(order.items ?? []).map(i => `${i.name} ×${i.qty}`).join(', ')}
+                                    <div style={{fontSize:14,overflowWrap:"anywhere",marginBottom:12}}>
+                                        {(order.items ?? []).map((item,i) => (
+                                            <div key={i} style={{paddingBlock:6}}>
+                                                <strong>{item.name} ×{item.qty} · ฿{item.price * item.qty}</strong>
+                                                <div>{item.selectedOptions?.map(o => o.choiceLabel || o.name).join(" · ")}</div>
+                                                <OrderNote>{item.specialNote}</OrderNote>
+                                            </div>
+                                        ))}
+                                        <OrderNote>{order.note}</OrderNote>
                                     </div>
+                                    <TakeawayPayment key={order.id + ":" + order.total} order={order} />
                                     <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
                                         <div style={{fontSize:'14px',fontWeight:700,color:'#7C3AED'}}>฿{(order.total ?? 0).toLocaleString()}</div>
                                         <div style={{display:'flex',gap:'6px'}}>
                                             {order.status === 'pending' && (
-                                                <button onClick={() => updateOrderStatus(order.id,'preparing')} style={{fontSize:'11px',padding:'5px 12px',background:'#FFF7ED',color:'#EA580C',border:'1px solid #FDBA74',borderRadius:'8px',fontWeight:600,cursor:'pointer'}}>กำลังทำ</button>
+                                                <button onClick={() => changeStatus(order.id,'preparing')} style={{fontSize:'15px',minHeight:'44px',padding:'8px 16px',background:'#FFF7ED',color:'#EA580C',border:'1px solid #FDBA74',borderRadius:'8px',fontWeight:600,cursor:'pointer'}}>กำลังทำ</button>
                                             )}
                                             {order.status === 'preparing' && (
-                                                <button onClick={() => updateOrderStatus(order.id,'ready')} style={{fontSize:'11px',padding:'5px 12px',background:'#D1FAE5',color:'#059669',border:'1px solid #6EE7B7',borderRadius:'8px',fontWeight:600,cursor:'pointer'}}>พร้อมแล้ว</button>
-                                            )}
-                                            {order.status === 'ready' && (
-                                                <button onClick={() => updateOrderStatus(order.id,'done')} style={{fontSize:'11px',padding:'5px 12px',background:'#F3F4F6',color:'#374151',border:'1px solid #D1D5DB',borderRadius:'8px',fontWeight:600,cursor:'pointer'}}>รับแล้ว ✓</button>
+                                                <button onClick={() => changeStatus(order.id,'ready')} style={{fontSize:'15px',minHeight:'44px',padding:'8px 16px',background:'#D1FAE5',color:'#059669',border:'1px solid #6EE7B7',borderRadius:'8px',fontWeight:600,cursor:'pointer'}}>พร้อมแล้ว</button>
                                             )}
                                         </div>
                                     </div>
@@ -970,7 +1139,7 @@ export default function AdminPage() {
                                     <div style={{fontSize:'13px',color:'#6B7280',whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis',width:'100%',marginBottom:'6px'}}>
                                         {(order.items ?? []).map((i) => `${i.name} ×${i.qty}`).join(", ")}
                                     </div>
-                                    <div style={{fontSize:'15px',fontWeight:700,color:'#111111'}}>฿{order.total.toLocaleString()}</div>
+                                    <div style={{fontSize:'15px',fontWeight:700,color:'#111111'}}>฿{(order.total ?? 0).toLocaleString()}</div>
                                 </button>
                             ))
                         )}
@@ -1157,6 +1326,8 @@ export default function AdminPage() {
                                     <div style={{fontSize:'26px',fontWeight:800,color:'#16A34A'}}>฿{Math.round(todayRevenue / doneOrders.length).toLocaleString()}</div>
                                 </div>
                             )}
+
+                            <button onClick={() => window.confirm('ออกจากระบบ? ครั้งหน้าต้องใส่อีเมลและรหัสผ่านใหม่') && signOutOwner()} style={{minHeight:'44px',background:'none',border:'none',fontSize:'14px',color:'#6B7280',textDecoration:'underline'}}>ออกจากระบบ</button>
                         </div>
                     );
                 })()}

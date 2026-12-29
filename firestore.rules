@@ -2,38 +2,60 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Only the owner's account can run the shop. Replace the text below with
+    // the User UID from Firebase Console > Authentication > Users.
+    // Being signed in is not enough: anyone may be able to register an account.
+    function isOwner() {
+      return request.auth != null && request.auth.uid == 'PUT_OWNER_UID_HERE';
+    }
+
     // ── ORDERS ──────────────────────────────────────────────────────────────
-    // Customers create orders anonymously (no login required).
-    // Admin reads and updates orders via the dashboard.
-    // Deletes are disabled — orders are permanent records.
-    //
-    // TODO (add auth): change read/update to:
-    //   allow read, update: if request.auth != null && request.auth.token.admin == true;
+    // Customers create orders without logging in and may open one order by its
+    // id (the status sheet). Only the owner can list or change orders.
+    // Orders are never deleted.
+    function validOrder(o) {
+      return o.keys().hasOnly(['table', 'orderType', 'customerName', 'queueNumber', 'items', 'total', 'note', 'status', 'createdAt'])
+        && o.status == 'pending'
+        && o.createdAt == request.time
+        && ((o.orderType == 'dine-in' && o.table in [1, 2, 3, 4, 5, 6, 7, 8])
+            || (o.orderType == 'takeaway' && o.table == 'takeaway' && o.queueNumber is int))
+        && o.customerName is string && o.customerName.size() <= 60
+        && o.note is string && o.note.size() <= 500
+        && o.items is list && o.items.size() > 0 && o.items.size() <= 50
+        && o.total is number && o.total >= 0 && o.total <= 50000;
+    }
     match /orders/{orderId} {
-      allow create: if true;
-      allow read, update: if true;
+      allow create: if validOrder(request.resource.data);
+      allow get: if true;
+      allow list, update: if isOwner();
       allow delete: if false;
     }
 
-    // ── MENU ────────────────────────────────────────────────────────────────
-    // All customers can read the menu without logging in.
-    // Admin can write (add, update, delete) menu items.
-    //
-    // TODO (add auth): change write to:
-    //   allow write: if request.auth != null && request.auth.token.admin == true;
-    match /menu/{itemId} {
-      allow read: if true;
-      allow write: if true;
+    // ── TAKEAWAY QUEUE ──────────────────────────────────────────────────────
+    // One document per day, for example counters/takeaway-2026-12-29 { count: 7 }.
+    // It can only go up by one.
+    match /counters/{counterId} {
+      allow get: if true;
+      allow create: if counterId.matches('takeaway-[0-9]{4}-[0-9]{2}-[0-9]{2}')
+        && request.resource.data.keys().hasOnly(['count'])
+        && request.resource.data.count == 1;
+      allow update: if request.resource.data.keys().hasOnly(['count'])
+        && request.resource.data.count == resource.data.count + 1;
     }
 
-    // ── CATEGORIES ──────────────────────────────────────────────────────────
-    // Same policy as menu — public read, admin write.
-    //
-    // TODO (add auth): change write to:
-    //   allow write: if request.auth != null && request.auth.token.admin == true;
+    // ── MENU, CATEGORIES, OPTION GROUPS ─────────────────────────────────────
+    // Everyone can read, only the owner can change.
+    match /menu/{itemId} {
+      allow read: if true;
+      allow write: if isOwner();
+    }
     match /categories/{categoryId} {
       allow read: if true;
-      allow write: if true;
+      allow write: if isOwner();
+    }
+    match /optionGroups/{groupId} {
+      allow read: if true;
+      allow write: if isOwner();
     }
   }
 }

@@ -7,7 +7,7 @@ import {
   addOrder,
   listenToOptionGroups,
   listenToOrdersByIds,
-  getTodayTakeawayCount,
+  addTakeawayOrder,
 } from "@/lib/firestore";
 import { CATEGORIES } from "@/data/menu";
 
@@ -18,9 +18,11 @@ import { CATEGORIES } from "@/data/menu";
 const SESSION_KEY = "sessionOrderIds";
 const NAME_KEY = "customerName";
 
+// Only today's orders are kept, as { date, ids }
 function getSessionOrderIds() {
   try {
-    return JSON.parse(localStorage.getItem(SESSION_KEY) || "[]");
+    const saved = JSON.parse(localStorage.getItem(SESSION_KEY));
+    return saved?.date === new Date().toDateString() ? saved.ids : [];
   } catch {
     return [];
   }
@@ -29,7 +31,7 @@ function getSessionOrderIds() {
 function pushSessionOrderId(id) {
   const ids = getSessionOrderIds();
   if (!ids.includes(id)) ids.push(id);
-  localStorage.setItem(SESSION_KEY, JSON.stringify(ids));
+  localStorage.setItem(SESSION_KEY, JSON.stringify({ date: new Date().toDateString(), ids }));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -48,13 +50,14 @@ function NameScreen({ table, onDone }) {
     <div style={{position:'fixed',inset:0,background:'white',zIndex:100,display:'flex',alignItems:'center',justifyContent:'center',padding:'24px'}}>
       <div style={{width:'100%',maxWidth:'360px',textAlign:'center'}}>
         <div style={{fontSize:'64px',marginBottom:'16px'}}>🍜</div>
-        <h1 style={{fontSize:'26px',fontWeight:800,color:'#111111',marginBottom:'6px'}}>ร้านแม่</h1>
+        <h1 style={{fontSize:'26px',fontWeight:800,color:'#111111',marginBottom:'6px'}}>ครัวตุ๊กตาอาหารตามสั่ง</h1>
         <p style={{fontSize:'14px',color:'#7C3AED',fontWeight:600,marginBottom:'32px'}}>โต๊ะ {table}</p>
         <form onSubmit={handleSubmit} style={{display:'flex',flexDirection:'column',gap:'14px'}}>
           <input
             autoFocus
             type="text"
             placeholder="ชื่อของคุณ"
+            maxLength={60}
             value={name}
             onChange={(e) => setName(e.target.value)}
             style={{border:'1px solid #E5E7EB',borderRadius:'10px',padding:'12px 16px',fontSize:'16px',width:'100%',outline:'none',boxSizing:'border-box',textAlign:'center'}}
@@ -79,6 +82,8 @@ function NameScreen({ table, onDone }) {
 function statusInfo(status) {
   switch (status) {
     case "preparing": return { label: "กำลังทำ", color: "#F59E0B", pulse: true };
+    case "done":      return { label: "ปิดบิลแล้ว", color: "#475569", pulse: false };
+    case "paid":      return { label: "จ่ายแล้ว", color: "#059669", pulse: false };
     case "ready":     return { label: "พร้อมแล้ว", color: "#10B981", pulse: false };
     default:          return { label: "รอทำ", color: "#9CA3AF", pulse: false };
   }
@@ -111,7 +116,7 @@ function OrderStatusSheet({ table, customerName, onClose }) {
         <div style={{padding:'0 16px 12px',display:'flex',alignItems:'center',justifyContent:'space-between'}}>
           <div>
             <h2 style={{fontSize:'17px',fontWeight:700,margin:0}}>รายการของคุณ</h2>
-            <p style={{fontSize:'13px',color:'#6B7280',margin:'2px 0 0'}}>โต๊ะ {table} · {customerName}</p>
+            <p style={{fontSize:'13px',color:'#6B7280',margin:'2px 0 0'}}>{table === 'takeaway' ? 'สั่งกลับบ้าน' : `โต๊ะ ${table} · ${customerName}`}</p>
           </div>
           <button onClick={onClose} style={{background:'none',border:'none',fontSize:'20px',color:'#6B7280'}}>✕</button>
         </div>
@@ -128,7 +133,7 @@ function OrderStatusSheet({ table, customerName, onClose }) {
                     {item.selectedOptions && item.selectedOptions.length > 0 && (
                       <div style={{fontSize:'12px',color:'#6B7280',marginTop:'2px'}}>
                         {item.selectedOptions.map((o, j) => (
-                          <span key={j}>{j > 0 ? ' · ' : ''}{o.choiceLabel}{o.priceAdd > 0 ? ` +฿${o.priceAdd}` : ''}</span>
+                          <span key={j}>{j > 0 ? ' · ' : ''}{o.choiceLabel || o.name}{(o.priceAdd || o.price || 0) > 0 ? ` +฿${o.priceAdd || o.price}` : ''}</span>
                         ))}
                       </div>
                     )}
@@ -277,7 +282,12 @@ function ItemOptionsModal({ item, allGroups, onClose, onConfirm, editMode, initi
   });
   const [legacySelections, setLegacySelections] = useState(() => {
     const init = {};
-    legacyGroups.forEach((g) => (init[g.id] = 0));
+    const previous = initialSelections?.__legacyNames ?? [];
+    legacyGroups.forEach((g) => {
+      const sellable = (o) => o.available !== false;
+      const kept = g.options.findIndex((o) => sellable(o) && previous.includes(o.name));
+      init[g.id] = kept >= 0 ? kept : g.options.findIndex(sellable); // -1 when all are sold out
+    });
     return init;
   });
   const [qty, setQty] = useState(editMode ? (initialSelections?.__qty ?? 1) : 1);
@@ -340,14 +350,9 @@ function ItemOptionsModal({ item, allGroups, onClose, onConfirm, editMode, initi
         }
       });
     } else {
-      selectedOptions = legacyGroups.map((g) => g.options[legacySelections[g.id]]);
+      selectedOptions = legacyGroups.map((g) => g.options[legacySelections[g.id]]).filter(Boolean);
     }
     onConfirm(item, selectedOptions, addedPrice, qty, specialNote.trim());
-  }
-
-  // Helper: build initialSelections snapshot for edit re-open
-  function buildSelectionsSnapshot() {
-    return { ...inlineSelections, __qty: qty, __note: specialNote };
   }
 
   return (
@@ -446,12 +451,12 @@ function ItemOptionsModal({ item, allGroups, onClose, onConfirm, editMode, initi
                 {group.name} <span style={{fontSize:'12px',color:'#EF4444',fontWeight:500}}>(เลือก 1 อย่าง)</span>
               </div>
               {group.options.map((opt, idx) => (
-                <label key={idx} style={{display:'flex',alignItems:'center',justifyContent:'space-between',padding:'12px',border:'1px solid',borderColor: legacySelections[group.id]===idx ? '#7C3AED' : '#E5E7EB',borderRadius:'12px',marginBottom:'8px',background: legacySelections[group.id]===idx ? '#EDE9FE' : 'white',cursor:'pointer'}}>
+                <label key={idx} style={{display:'flex',alignItems:'center',justifyContent:'space-between',padding:'12px',border:'1px solid',borderColor: legacySelections[group.id]===idx ? '#7C3AED' : '#E5E7EB',borderRadius:'12px',marginBottom:'8px',background: legacySelections[group.id]===idx ? '#EDE9FE' : 'white',cursor:'pointer',opacity: opt.available === false ? 0.6 : 1}}>
                   <div style={{display:'flex',alignItems:'center',gap:'8px'}}>
-                    <input type="radio" name={group.id} checked={legacySelections[group.id]===idx} onChange={() => setLegacySelections({...legacySelections, [group.id]: idx})} style={{width:'18px',height:'18px',accentColor:'#7C3AED'}} />
+                    <input type="radio" name={group.id} disabled={opt.available === false} checked={legacySelections[group.id]===idx} onChange={() => setLegacySelections({...legacySelections, [group.id]: idx})} style={{width:'18px',height:'18px',accentColor:'#7C3AED'}} />
                     <span style={{fontSize:'15px',fontWeight:500,color: legacySelections[group.id]===idx ? '#7C3AED' : '#111111'}}>{opt.name}</span>
                   </div>
-                  {opt.price > 0 && <span style={{fontSize:'14px',color:'#6B7280'}}>+฿{opt.price}</span>}
+                  {opt.available === false ? <span style={{fontSize:'12px',color:'#6B7280'}}>หมด</span> : opt.price > 0 && <span style={{fontSize:'14px',color:'#6B7280'}}>+฿{opt.price}</span>}
                 </label>
               ))}
             </div>
@@ -463,6 +468,7 @@ function ItemOptionsModal({ item, allGroups, onClose, onConfirm, editMode, initi
             <textarea
               value={specialNote}
               onChange={(e) => setSpecialNote(e.target.value)}
+              maxLength={200}
               placeholder="เช่น ไม่ใส่ผงชูรส, เผ็ดน้อย, ไม่ใส่ผัก..."
               rows={2}
               style={{
@@ -556,6 +562,7 @@ function CartDrawer({ cartItems, totalPrice, note, setNote, onClose, onSubmit, s
                 type="text"
                 value={takeawayName}
                 onChange={(e) => setTakeawayName(e.target.value)}
+                maxLength={60}
                 placeholder="กรุณากรอกชื่อของคุณ"
                 autoFocus
                 style={{
@@ -575,6 +582,7 @@ function CartDrawer({ cartItems, totalPrice, note, setNote, onClose, onSubmit, s
             <textarea
               value={note}
               onChange={(e) => setNote(e.target.value)}
+              maxLength={500}
               placeholder="หมายเหตุ (ถ้ามี)"
               style={{width:'100%',padding:'12px',border:'1px solid #E5E7EB',borderRadius:'10px',fontSize:'14px',resize:'none',outline:'none'}}
               rows={2}
@@ -603,9 +611,25 @@ function CartDrawer({ cartItems, totalPrice, note, setNote, onClose, onSubmit, s
 // MenuPageInner — main component
 // ─────────────────────────────────────────────────────────────────────────────
 
-function MenuPageInner() {
+// Same key only for the same dish with the same choices and the same request
+function cartKeyFor(baseItem, selectedOptions, specialNote) {
+  const optionsKey = selectedOptions.map((o) => o.choiceLabel || o.name || "").join("|");
+  return baseItem.id + (optionsKey ? `_${optionsKey}` : "") + (specialNote ? `__${specialNote}` : "");
+}
+
+function CheckedMenu() {
   const searchParams = useSearchParams();
-  const table = searchParams.get("table") ?? "?";
+  const tables = searchParams.getAll("table");
+  if (tables.length !== 1 || !/^(?:[1-5]|takeaway)$/.test(tables[0])) {
+    return <main role="alert" style={{padding:32,textAlign:"center"}}>
+      <h1>ไม่พบโต๊ะหรือจุดสั่งอาหาร</h1>
+      <p>กรุณาสแกน QR ที่โต๊ะหรือจุดสั่งกลับบ้านอีกครั้ง</p>
+    </main>;
+  }
+  return <MenuPageInner key={tables[0]} table={tables[0]} />;
+}
+
+function MenuPageInner({ table }) {
 
   // ── Feature 1: Customer Name ─────────────────────────────────────────────
   const [customerName, setCustomerName] = useState(null); // null = not yet checked
@@ -684,14 +708,7 @@ function MenuPageInner() {
   };
 
   const addToCart = (baseItem, selectedOptions = [], addedPrice = 0, qty = 1, specialNote = "") => {
-    // Build a stable cart key from name + options + note (so same item with diff notes = separate rows)
-    const optionsKey = selectedOptions
-      .map((o) => o.choiceLabel || o.name || "")
-      .join("|");
-    const noteKey = specialNote ? `__${specialNote}` : "";
-    const cartItemId = optionsKey
-      ? `${baseItem.id}_${optionsKey}${noteKey}`
-      : specialNote ? `${baseItem.id}${noteKey}` : baseItem.id;
+    const cartItemId = cartKeyFor(baseItem, selectedOptions, specialNote);
 
     const nameWithOpts = selectedOptions.length > 0
       ? `${baseItem.name} (${selectedOptions.map((o) => o.choiceLabel || o.name).join(", ")})`
@@ -717,7 +734,8 @@ function MenuPageInner() {
     setSelectedItem(null);
   };
 
-  // Update an existing cart item in-place (for edit mode)
+  // Replace a cart item after editing. Its key changes with its choices, so that
+  // adding the original dish again does not count as the edited one.
   const updateCartItem = (cartKey, baseItem, selectedOptions, addedPrice, qty, specialNote) => {
     const nameWithOpts = selectedOptions.length > 0
       ? `${baseItem.name} (${selectedOptions.map((o) => o.choiceLabel || o.name).join(", ")})`
@@ -725,17 +743,19 @@ function MenuPageInner() {
     setCart((prev) => {
       const existing = prev[cartKey];
       if (!existing) return prev;
-      return {
-        ...prev,
-        [cartKey]: {
-          ...existing,
-          name: nameWithOpts,
-          price: baseItem.price + addedPrice,
-          qty,
-          selectedOptions,
-          specialNote,
-        },
+      const newKey = cartKeyFor(baseItem, selectedOptions, specialNote);
+      const next = { ...prev };
+      delete next[cartKey];
+      next[newKey] = {
+        ...existing,
+        id: newKey,
+        name: nameWithOpts,
+        price: baseItem.price + addedPrice,
+        qty: qty + (next[newKey]?.qty ?? 0),
+        selectedOptions,
+        specialNote,
       };
+      return next;
     });
     setEditCartItem(null);
   };
@@ -767,41 +787,36 @@ function MenuPageInner() {
       }));
       const freshTotal = freshItems.reduce((s, i) => s + i.price * i.qty, 0);
 
-      let orderData;
+      let orderId;
       if (isTakeaway) {
-        const queueNumber = await getTodayTakeawayCount();
-        orderData = {
+        const name = takeawayName.trim();
+        const order = await addTakeawayOrder({
           table: 'takeaway',
           orderType: 'takeaway',
-          customerName: takeawayName.trim(),
-          queueNumber,
+          customerName: name,
           items: freshItems,
           total: freshTotal,
           note,
-        };
+        });
+        orderId = order.id;
+        setSuccessInfo({ queueNumber: order.queueNumber, customerName: name });
       } else {
-        orderData = {
+        orderId = await addOrder({
           table: Number(table),
           orderType: 'dine-in',
-          customerName: customerName || "",
+          customerName: (customerName || "").slice(0, 60),
           items: freshItems,
           total: freshTotal,
           note,
-        };
+        });
+        setSuccessInfo(null);
       }
-
-      const orderId = await addOrder(orderData);
       // Feature 5: save order ID to session
       pushSessionOrderId(orderId);
       setSessionOrderCount(getSessionOrderIds().length);
       setCart({});
       setNote("");
       setShowCart(false);
-      if (isTakeaway) {
-        setSuccessInfo({ queueNumber: orderData.queueNumber, customerName: orderData.customerName });
-      } else {
-        setSuccessInfo(null);
-      }
       setShowSuccess(true);
     } catch (err) {
       console.error("addOrder failed:", err);
@@ -1082,6 +1097,7 @@ function MenuPageInner() {
                   }
                 });
               }
+              initSel.__legacyNames = i.selectedOptions.map((o) => o.name);
               initSel.__qty = i.qty;
               initSel.__note = i.specialNote ?? '';
               setEditCartItem({ cartKey: i.id, item: menuItem, initialSelections: initSel });
@@ -1138,7 +1154,7 @@ function MenuPageInner() {
 export default function MenuPage() {
   return (
     <Suspense fallback={<div style={{padding:'24px',textAlign:'center',color:'#6B7280'}}>กำลังโหลด...</div>}>
-      <MenuPageInner />
+      <CheckedMenu />
     </Suspense>
   );
 }
