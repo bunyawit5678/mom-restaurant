@@ -17,7 +17,7 @@ service cloud.firestore {
       return o.keys().hasOnly(['table', 'orderType', 'customerName', 'queueNumber', 'items', 'total', 'note', 'status', 'createdAt'])
         && o.status == 'pending'
         && o.createdAt == request.time
-        && ((o.orderType == 'dine-in' && o.table in [1, 2, 3, 4, 5, 6, 7, 8])
+        && ((o.orderType == 'dine-in' && o.table in [1, 2, 3, 4, 5])
             || (o.orderType == 'takeaway' && o.table == 'takeaway' && o.queueNumber is int))
         && o.customerName is string && o.customerName.size() <= 60
         && o.note is string && o.note.size() <= 500

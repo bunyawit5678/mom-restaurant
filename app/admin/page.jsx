@@ -24,7 +24,8 @@ import OwnerGate from "@/components/OwnerGate";
 
 // Config
 const PROMPTPAY_PHONE = "0637305219";
-const NUM_TABLES = 8;
+// ต้องตรงกับ app/menu/page.jsx, firestore.rules และ scripts/generateTableQR.js
+const NUM_TABLES = 5;
 
 function StatusBadge({ status }) {
     const map = {
@@ -122,24 +123,35 @@ function subscribeOnline(onChange) {
 }
 
 function TakeawayPayment({ order }) {
+    const [open, setOpen] = useState(false);
     const [amount, setAmount] = useState(order.total);
-    return <>
-        <label>ยอดรับชำระ ฿ <input type="number" step="0.01" min="0.01" value={amount}
-            onChange={e => setAmount(e.target.value)} style={{width:110,padding:8}} /></label>
-        {validAmount(amount) && <PromptPayQR amount={Number(amount)} phone={PROMPTPAY_PHONE} />}
-        {order.status === "ready" && <button disabled={!canClose(amount)}
-            style={{background:"#065F46",color:"white",padding:12,borderRadius:10,width:"100%"}}
-            onClick={async () => {
-                if (!confirmPaid(amount)) return;
-                try { await updateOrder(order.id, {total:Number(amount),status:"done"}); }
-                catch { alert("ปิดบิลไม่สำเร็จ กรุณาตรวจการเชื่อมต่อ"); }
-            }}>รับเงินและส่งมอบแล้ว ✓</button>}
-    </>;
+    return <div style={{marginTop:12}}>
+        <button aria-expanded={open} onClick={() => setOpen(o => !o)}
+            style={{width:"100%",minHeight:48,background:"#7C3AED",color:"white",border:"none",borderRadius:10,fontSize:16,fontWeight:700}}>เก็บเงิน</button>
+        {open && <div style={{display:"flex",flexDirection:"column",gap:12,marginTop:12}}>
+            <label style={{display:"flex",alignItems:"center",gap:8,fontSize:15,fontWeight:700}}>ยอดสุทธิ
+                <input type="number" step="0.01" min="0" value={amount} onChange={e => setAmount(e.target.value)}
+                    style={{flex:1,minWidth:0,padding:12,fontSize:24,fontWeight:700,color:"#7C3AED",border:"1px solid #E5E7EB",borderRadius:12,textAlign:"right",background:"white"}} /> ฿</label>
+            <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}>
+                {[10, 15, 20].map(n => <button key={n} onClick={() => setAmount(a => (Number(a) || 0) + n)}
+                    style={{minHeight:44,padding:"6px 16px",background:"white",color:"#374151",border:"1px solid #E5E7EB",borderRadius:20,fontSize:15,fontWeight:600}}>+{n}</button>)}
+            </div>
+            {validAmount(amount) && <PromptPayQR amount={Number(amount)} phone={PROMPTPAY_PHONE} />}
+            {order.status === "ready" ? <button disabled={!canClose(amount)}
+                style={{background:"#065F46",color:"white",border:"none",padding:16,borderRadius:10,width:"100%",fontSize:16,fontWeight:700}}
+                onClick={async () => {
+                    if (!confirmPaid(amount)) return;
+                    try { await updateOrder(order.id, {total:Number(amount),status:"done"}); }
+                    catch { alert("ปิดบิลไม่สำเร็จ กรุณาตรวจการเชื่อมต่อ"); }
+                }}>รับเงินและส่งมอบแล้ว ✓</button>
+                : <div style={{fontSize:14,color:"#374151"}}>อาหารเสร็จแล้วกด พร้อมแล้ว ก่อน จึงจะปิดบิลได้</div>}
+        </div>}
+    </div>;
 }
 
 function OrderNote({ children }) {
-    return children ? <div style={{background:"#FEF3C7",color:"#78350F",padding:8,
-        whiteSpace:"pre-wrap",overflowWrap:"anywhere",fontWeight:600}}>{children}</div> : null;
+    return children ? <div style={{background:"#FFEDD5",color:"#7C2D12",border:"2px solid #F97316",borderRadius:8,padding:8,margin:"4px 0",
+        fontSize:15,whiteSpace:"pre-wrap",overflowWrap:"anywhere",fontWeight:700}}>📝 {children}</div> : null;
 }
 
 function TableModal({ tableNum, orders, onClose, onClear }) {
@@ -302,9 +314,7 @@ function HistoryModal({ order, onClose }) {
                             <div style={{fontSize:'14px',fontWeight:600,color:'#111111'}}>฿{item.qty * item.price}</div>
                         </div>
                     ))}
-                    {order.note && (
-                        <div style={{background:'#F3F4F6',padding:'12px',borderRadius:'8px',marginTop:'16px',fontSize:'13px',color:'#374151'}}>{order.note}</div>
-                    )}
+                    <OrderNote>{order.note}</OrderNote>
                     <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginTop:'24px'}}>
                         <StatusBadge status={order.status} />
                         <span style={{fontSize:'20px',fontWeight:700,color:'#7C3AED'}}>฿{(order.total ?? 0).toLocaleString()}</span>
@@ -1103,7 +1113,6 @@ function Dashboard() {
                                         ))}
                                         <OrderNote>{order.note}</OrderNote>
                                     </div>
-                                    <TakeawayPayment key={order.id + ":" + order.total} order={order} />
                                     <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
                                         <div style={{fontSize:'14px',fontWeight:700,color:'#7C3AED'}}>฿{(order.total ?? 0).toLocaleString()}</div>
                                         <div style={{display:'flex',gap:'6px'}}>
@@ -1115,6 +1124,7 @@ function Dashboard() {
                                             )}
                                         </div>
                                     </div>
+                                    <TakeawayPayment key={order.id + ":" + order.total} order={order} />
                                 </div>
                             ))
                         )}
